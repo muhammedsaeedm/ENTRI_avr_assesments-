@@ -1,0 +1,309 @@
+#define F_CPU 16000000UL
+#include <avr/io.h>
+#include <util/delay.h>
+#include <stdio.h>
+#include <avr/pgmspace.h>
+
+#define I2C_CLK 100000UL
+
+void i2c_init(void)
+{
+    TWSR = 0x00;
+    TWBR = (uint8_t)(((F_CPU / I2C_CLK) - 16) / 2);
+    TWCR = (1 << TWEN);
+}
+
+void i2c_start(void)
+{
+    TWCR = (1 << TWINT) | (1 << TWSTA) | (1 << TWEN);
+    while (!(TWCR & (1 << TWINT)));
+}
+
+void i2c_stop(void)
+{
+    TWCR = (1 << TWINT) | (1 << TWSTO) | (1 << TWEN);
+    _delay_us(10);
+}
+
+void i2c_write(uint8_t dat)
+{
+    TWDR = dat;
+    TWCR = (1 << TWINT) | (1 << TWEN);
+    while (!(TWCR & (1 << TWINT)));
+}
+
+uint8_t i2c_read_ack(void)
+{
+    TWCR = (1 << TWINT) | (1 << TWEN) | (1 << TWEA);
+    while (!(TWCR & (1 << TWINT)));
+    return TWDR;
+}
+
+uint8_t i2c_read_nack(void)
+{
+    TWCR = (1 << TWINT) | (1 << TWEN);
+    while (!(TWCR & (1 << TWINT)));
+    return TWDR;
+}
+
+#define BMP_ADDR (0x76 << 1)
+
+static uint16_t cal_T1;
+static int16_t  cal_T2;
+static int16_t  cal_T3;
+static int32_t  t_fne;
+
+void bmp_write(uint8_t reg, uint8_t val)
+{
+    i2c_start();
+    i2c_write(BMP_ADDR);
+    i2c_write(reg);
+    i2c_write(val);
+    i2c_stop();
+}
+
+uint8_t bmp_read(uint8_t reg)
+{
+    i2c_start();
+    i2c_write(BMP_ADDR);
+    i2c_write(reg);
+    i2c_start();
+    i2c_write(BMP_ADDR | 0x01);
+    uint8_t v = i2c_read_nack();
+    i2c_stop();
+    return v;
+}
+
+void bmp_read_cal(void)
+{
+    i2c_start();
+    i2c_write(BMP_ADDR);
+    i2c_write(0x88);
+    i2c_start();
+    i2c_write(BMP_ADDR | 0x01);
+
+    cal_T1 = i2c_read_ack() | (i2c_read_ack() << 8);
+    cal_T2 = i2c_read_ack() | (i2c_read_ack() << 8);
+    cal_T3 = i2c_read_ack() | (i2c_read_nack() << 8);
+    i2c_stop();
+}
+
+void bmp_setup(void)
+{
+    bmp_read_cal();
+    bmp_write(0xF4, 0x27);
+    bmp_write(0xF5, 0xA0);
+}
+
+int32_t bmp_get_temp(void)
+{
+    i2c_start();
+    i2c_write(BMP_ADDR);
+    i2c_write(0xFA);
+    i2c_start();
+    i2c_write(BMP_ADDR | 0x01);
+
+    uint8_t msb  = i2c_read_ack();
+    uint8_t lsb  = i2c_read_ack();
+    uint8_t xlsb = i2c_read_nack();
+    i2c_stop();
+
+    int32_t raw_t = ((int32_t)msb << 12) | ((int32_t)lsb << 4) | ((int32_t)xlsb >> 4);
+
+    int32_t v1 = ((((raw_t >> 3) - ((int32_t)cal_T1 << 1))) * ((int32_t)cal_T2)) >> 11;
+    int32_t v2 = (((((raw_t >> 4) - ((int32_t)cal_T1)) * ((raw_t >> 4) - ((int32_t)cal_T1))) >> 12) * ((int32_t)cal_T3)) >> 14;
+    t_fne = v1 + v2;
+    int32_t res = (t_fne * 5 + 128) >> 8;
+    return res;
+}
+
+#define OLED_ADDR (0x3C << 1)
+
+static const uint8_t PROGMEM fnt_5x7[][5] = {
+    {0x00, 0x00, 0x00, 0x00, 0x00},
+    {0x00, 0x00, 0x5F, 0x00, 0x00},
+    {0x00, 0x07, 0x00, 0x07, 0x00},
+    {0x14, 0x7F, 0x14, 0x7F, 0x14},
+    {0x24, 0x2A, 0x7F, 0x2A, 0x12},
+    {0x23, 0x13, 0x08, 0x64, 0x62},
+    {0x36, 0x49, 0x55, 0x22, 0x50},
+    {0x00, 0x05, 0x03, 0x00, 0x00},
+    {0x00, 0x1C, 0x22, 0x41, 0x00},
+    {0x00, 0x41, 0x22, 0x1C, 0x00},
+    {0x14, 0x08, 0x3E, 0x08, 0x14},
+    {0x08, 0x08, 0x3E, 0x08, 0x08},
+    {0x00, 0x50, 0x30, 0x00, 0x00},
+    {0x08, 0x08, 0x08, 0x08, 0x08},
+    {0x00, 0x60, 0x60, 0x00, 0x00},
+    {0x20, 0x10, 0x08, 0x04, 0x02},
+    {0x3E, 0x51, 0x49, 0x45, 0x3E},
+    {0x00, 0x42, 0x7F, 0x40, 0x00},
+    {0x42, 0x61, 0x51, 0x49, 0x46},
+    {0x21, 0x41, 0x45, 0x4B, 0x31},
+    {0x18, 0x14, 0x12, 0x7F, 0x10},
+    {0x27, 0x45, 0x45, 0x45, 0x39},
+    {0x3C, 0x4A, 0x49, 0x49, 0x30},
+    {0x01, 0x71, 0x09, 0x05, 0x03},
+    {0x36, 0x49, 0x49, 0x49, 0x36},
+    {0x06, 0x49, 0x49, 0x29, 0x1E},
+    {0x00, 0x36, 0x36, 0x00, 0x00},
+    {0x00, 0x56, 0x36, 0x00, 0x00},
+    {0x08, 0x14, 0x22, 0x41, 0x00},
+    {0x14, 0x14, 0x14, 0x14, 0x14},
+    {0x00, 0x41, 0x22, 0x14, 0x08},
+    {0x02, 0x01, 0x51, 0x09, 0x06},
+    {0x32, 0x49, 0x79, 0x41, 0x3E},
+    {0x7E, 0x11, 0x11, 0x11, 0x7E},
+    {0x7F, 0x49, 0x49, 0x49, 0x36},
+    {0x3E, 0x41, 0x41, 0x41, 0x22},
+    {0x7F, 0x41, 0x41, 0x22, 0x1C},
+    {0x7F, 0x49, 0x49, 0x49, 0x41},
+    {0x7F, 0x09, 0x09, 0x09, 0x01},
+    {0x3E, 0x41, 0x49, 0x49, 0x7A},
+    {0x7F, 0x08, 0x08, 0x08, 0x7F},
+    {0x00, 0x41, 0x7F, 0x41, 0x00},
+    {0x20, 0x40, 0x41, 0x3F, 0x01},
+    {0x7F, 0x08, 0x14, 0x22, 0x41},
+    {0x7F, 0x40, 0x40, 0x40, 0x40},
+    {0x7F, 0x02, 0x0C, 0x02, 0x7F},
+    {0x7F, 0x04, 0x08, 0x10, 0x7F},
+    {0x3E, 0x41, 0x41, 0x41, 0x3E},
+    {0x7F, 0x09, 0x09, 0x09, 0x06},
+    {0x3E, 0x41, 0x51, 0x21, 0x5E},
+    {0x7F, 0x09, 0x19, 0x29, 0x46},
+    {0x46, 0x49, 0x49, 0x49, 0x31},
+    {0x01, 0x01, 0x7F, 0x01, 0x01},
+    {0x3F, 0x40, 0x40, 0x40, 0x3F},
+    {0x1F, 0x20, 0x40, 0x20, 0x1F},
+    {0x3F, 0x40, 0x38, 0x40, 0x3F},
+    {0x63, 0x14, 0x08, 0x14, 0x63},
+    {0x07, 0x08, 0x70, 0x08, 0x07},
+    {0x61, 0x51, 0x49, 0x45, 0x43}
+};
+
+void oled_cmd(uint8_t cmd)
+{
+    i2c_start();
+    i2c_write(OLED_ADDR);
+    i2c_write(0x00);
+    i2c_write(cmd);
+    i2c_stop();
+}
+
+void oled_dat(uint8_t dat)
+{
+    i2c_start();
+    i2c_write(OLED_ADDR);
+    i2c_write(0x40);
+    i2c_write(dat);
+    i2c_stop();
+}
+
+void oled_setup(void)
+{
+    oled_cmd(0xAE);
+    oled_cmd(0xD5);
+    oled_cmd(0x80);
+    oled_cmd(0xA8);
+    oled_cmd(0x3F);
+    oled_cmd(0xD3);
+    oled_cmd(0x00);
+    oled_cmd(0x40);
+    oled_cmd(0x8D);
+    oled_cmd(0x14);
+    oled_cmd(0x20);
+    oled_cmd(0x02);
+    oled_cmd(0xA1);
+    oled_cmd(0xC8);
+    oled_cmd(0xDA);
+    oled_cmd(0x12);
+    oled_cmd(0x81);
+    oled_cmd(0xCF);
+    oled_cmd(0xD9);
+    oled_cmd(0xF1);
+    oled_cmd(0xDB);
+    oled_cmd(0x40);
+    oled_cmd(0xA4);
+    oled_cmd(0xA6);
+    oled_cmd(0xAF);
+}
+
+void oled_clr(void)
+{
+    for (uint8_t pg = 0; pg < 8; pg++)
+    {
+        oled_cmd(0xB0 + pg);
+        oled_cmd(0x00);
+        oled_cmd(0x10);
+        for (uint8_t c = 0; c < 128; c++)
+        {
+            oled_dat(0x00);
+        }
+    }
+}
+
+void oled_cursr(uint8_t pg, uint8_t col)
+{
+    oled_cmd(0xB0 + pg);
+    oled_cmd(0x00 | (col & 0x0F));
+    oled_cmd(0x10 | ((col >> 4) & 0x0F));
+}
+
+void oled_chr(char c)
+{
+    if (c >= 'a' && c <= 'z')
+    {
+        c = (char)(c - 32);
+    }
+    if (c < 32 || c > 90)
+    {
+        c = ' ';
+    }
+    uint8_t indx = (uint8_t)(c - 32);
+    for (uint8_t i = 0; i < 5; i++)
+    {
+        oled_dat(pgm_read_byte(&(fnt_5x7[indx][i])));
+    }
+    oled_dat(0x00);
+}
+
+void oled_str(uint8_t pg, uint8_t col, const char *s)
+{
+    oled_cursr(pg, col);
+    while (*s)
+    {
+        oled_chr(*s++);
+    }
+}
+
+int main(void)
+{
+    i2c_init();
+    _delay_ms(100);
+
+    oled_setup();
+    oled_clr();
+    bmp_setup();
+
+    oled_str(0, 16, "WEATHER STATION");
+    oled_str(1, 0, "---------------------");
+
+    char temp_buf[24];
+
+    while (1)
+    {
+        int32_t temp_raw = bmp_get_temp();
+        int16_t temp_i = (int16_t)(temp_raw / 100);
+        int16_t temp_f = (int16_t)(temp_raw % 100);
+        if (temp_f < 0) temp_f = -temp_f;
+
+        snprintf(temp_buf, sizeof(temp_buf), "TEMP: %d.%02d C", temp_i, temp_f);
+
+        oled_str(3, 10, temp_buf);
+        oled_str(5, 10, "STATUS: RUNNING");
+
+        _delay_ms(2000);
+    }
+
+    return 0;
+}
